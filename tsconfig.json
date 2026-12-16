@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["server", "src", "tests", "playwright.config.ts", "sdk/*.ts", "examples"]
+  "include": ["server", "src", "tests", "playwright.config.ts", "sdk/*.ts", "shared.ts", "examples"]
 }
