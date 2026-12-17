@@ -99,7 +99,10 @@ export function api(path: string) {
       throw new Problem(403, 'Wrong read key.')
     // Fault injection affects this SDK request only. Other clients keep refreshing.
     if (req.get('x-demo-outage') === '1') throw new Problem(503, 'Snapshot service unavailable.')
-    res.json(store.snapshot(environment))
+    const snapshot = store.snapshot(environment)
+    // Omit one rule but leave the journal count intact. Never mutate the store.
+    if (req.get('x-demo-partial') === '1') delete snapshot.flags['express-checkout']
+    res.json(snapshot)
   })
   app.use(express.static('dist'))
   const error: ErrorRequestHandler = (err, _req, res, _next) => {

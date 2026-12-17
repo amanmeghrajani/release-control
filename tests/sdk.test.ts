@@ -114,6 +114,66 @@ test('unknown flags and empty subjects honor the default even when fully enabled
   assert.equal(client.evaluate(key, ' ').reason, 'missing-subject')
   assert.equal(client.evaluate(key, ' ').enabled, false)
 })
+
+test('a partial response cannot seed a cold cache or renew a warm one', async () => {
+  const { client, at, set } = fixture()
+  const partial = { ...snapshot(10, 4), generation: 6 }
+  set(partial)
+  assert.equal(await client.refresh(), false)
+  assert.equal(client.evaluate(key, id).reason, 'no-snapshot')
+  set(snapshot())
+  assert(await client.refresh())
+  at(95)
+  set(partial)
+  assert.equal(await client.refresh(), false)
+  assert.equal(client.evaluate(key, id).revision, 3)
+  assert.equal(client.evaluate(key, id).reason, 'invalid-snapshot')
+  at(110)
+  assert.equal(client.evaluate(key, id).reason, 'expired')
+  assert.equal(client.evaluate(key, id).enabled, false)
+  set(snapshot(10, 4))
+  assert(await client.refresh())
+  assert.equal(client.evaluate(key, id).revision, 4)
+})
+
+test('a higher generation cannot hide rewritten, regressed or removed flags', async () => {
+  const { client, set } = fixture()
+  const pair = (revision: number, percent: number, other: number) => ({
+    environment: 'production',
+    generation: revision + other,
+    flags: {
+      [key]: { revision, percent },
+      'saved-baskets': { revision: other, percent: 100 },
+    },
+  })
+  set(pair(3, 35, 2))
+  assert(await client.refresh())
+  for (const bad of [pair(3, 0, 3), pair(2, 10, 4), snapshot(0, 6)]) {
+    set(bad)
+    assert.equal(await client.refresh(), false)
+    assert.equal(client.evaluate(key, id).enabled, true)
+    assert.equal(client.evaluate('saved-baskets', id).revision, 2)
+  }
+  // A real rollback advances the revision even when it reduces the exposure.
+  set(pair(4, 10, 5))
+  assert(await client.refresh())
+  assert.equal(client.evaluate(key, id).enabled, false)
+  assert.equal(client.evaluate('saved-baskets', id).revision, 5)
+})
+
+test('valid snapshots may add a flag and skip intermediate generations', async () => {
+  const { client, set } = fixture()
+  assert(await client.refresh())
+  set({
+    ...snapshot(),
+    generation: 8,
+    flags: { 'new-key': { revision: 5, percent: 70 }, ...snapshot().flags },
+  })
+  assert(await client.refresh())
+  assert.equal(client.evaluate('new-key', id).percent, 70)
+  assert.equal(client.evaluate(key, id).revision, 3)
+  assert(await client.refresh())
+})
 test('timeout cancels a stalled fetch and a later refresh can succeed', async () => {
   let stalled = true
   const client = new ReleaseClient({
@@ -130,7 +190,28 @@ test('timeout cancels a stalled fetch and a later refresh can succeed', async ()
   })
   assert.equal(await client.refresh(), false)
   assert.equal(client.evaluate(key, id).source, 'default')
+  assert.deepEqual(client.lastFailure, { kind: 'network' })
   stalled = false
   assert(await client.refresh())
   assert.equal(client.evaluate(key, id).source, 'snapshot')
+})
+
+test('invalid JSON and an HTTP failure expose distinct diagnostics and keep the same cache', async () => {
+  let response = Response.json(snapshot())
+  const client = new ReleaseClient({
+    environment: 'production',
+    origin: 'http://localhost',
+    readKey: 'sample',
+    fetcher: async () => response,
+  })
+  assert(await client.refresh())
+  response = new Response('{')
+  assert.equal(await client.refresh(), false)
+  assert.deepEqual(client.lastFailure, { kind: 'invalid-snapshot', status: 200 })
+  assert.equal(client.evaluate(key, id).reason, 'invalid-snapshot')
+  response = new Response(null, { status: 503 })
+  assert.equal(await client.refresh(), false)
+  assert.deepEqual(client.lastFailure, { kind: 'http', status: 503 })
+  assert.equal(client.evaluate(key, id).reason, 'unavailable')
+  assert.equal(client.evaluate(key, id).revision, 3)
 })

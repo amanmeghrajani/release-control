@@ -97,6 +97,40 @@ test('instant rollback appends a revision and online SDK sees it on refresh', as
   assert.equal(entry.percent, 10)
   assert.equal((await call(path, token, rollback)).status, 409)
 })
+test('a partial HTTP 200 after rollback affects only the requesting SDK', async (t) => {
+  const { call, login, origin, workspace } = await setup(t)
+  const token = await login('maya')
+  const { readKey } = await workspace(token)
+  let partial = false
+  const client = new ReleaseClient({
+    origin,
+    readKey,
+    environment: 'production',
+    fetcher: async (url, init) => {
+      const headers = new Headers(init?.headers)
+      if (partial) headers.set('X-Demo-Partial', '1')
+      return fetch(url, { ...init, headers })
+    },
+  })
+  assert(await client.refresh())
+  assert.equal((await call(path, token, rollback)).status, 201)
+  partial = true
+  assert.equal(await client.refresh(), false)
+  assert.deepEqual(client.lastFailure, { kind: 'invalid-snapshot', status: 200 })
+  const cached = client.evaluate('express-checkout', 'customer-42')
+  assert.equal(cached.source, 'cache')
+  assert.equal(cached.revision, 3)
+  const other = new ReleaseClient({ origin, readKey, environment: 'production' })
+  assert(await other.refresh())
+  assert.equal(other.evaluate('express-checkout', 'customer-42').revision, 4)
+  partial = false
+  assert(await client.refresh())
+  assert.equal(client.lastFailure, undefined)
+  assert.deepEqual(
+    client.evaluate('express-checkout', 'customer-42'),
+    other.evaluate('express-checkout', 'customer-42'),
+  )
+})
 test('bad inputs and no-op changes leave no audit row', async (t) => {
   const { login, call, workspace } = await setup(t)
   const token = await login('maya')

@@ -61,12 +61,14 @@ export function useWorkspace(environment: Environment, token: string) {
   return { data, problem, refresh: load }
 }
 
+type Simulation = 'live' | 'outage' | 'partial'
+
 export function useClient(data: Workspace, key: string, subject: string) {
-  const [outage, setOutage] = useState(false)
+  const [simulation, setSimulation] = useState<Simulation>('live')
   const [restart, setRestart] = useState(0)
   const [state, setState] = useState<'connecting' | 'online' | 'failed'>('connecting')
   const [, tick] = useState(0)
-  const down = useRef(false)
+  const mode = useRef<Simulation>('live')
   const sdk = useMemo(
     () =>
       new ReleaseClient({
@@ -76,7 +78,8 @@ export function useClient(data: Workspace, key: string, subject: string) {
         maxAgeMs: 60_000,
         fetcher: (url, init) => {
           const headers = new Headers(init?.headers)
-          if (down.current) headers.set('X-Demo-Outage', '1')
+          if (mode.current === 'outage') headers.set('X-Demo-Outage', '1')
+          if (mode.current === 'partial') headers.set('X-Demo-Partial', '1')
           return fetch(url, { ...init, headers })
         },
       }),
@@ -85,7 +88,7 @@ export function useClient(data: Workspace, key: string, subject: string) {
   const previous = useRef<Promise<boolean> | null>(null)
   useEffect(() => {
     let disposed = false
-    down.current = outage
+    mode.current = simulation
     async function refresh() {
       // An outstanding request may have started on the other side of a connectivity change.
       if (previous.current) await previous.current
@@ -105,14 +108,15 @@ export function useClient(data: Workspace, key: string, subject: string) {
       clearInterval(timer)
       clearInterval(age)
     }
-  }, [sdk, outage, data.generation])
+  }, [sdk, simulation, data.generation])
   return {
     decision: sdk.evaluate(key, subject, false),
-    outage,
+    simulation,
+    failure: sdk.lastFailure,
     state,
-    toggle: () => {
+    toggle: (fault: Exclude<Simulation, 'live'>) => {
       setState('connecting')
-      setOutage((v) => !v)
+      setSimulation((v) => (v === fault ? 'live' : fault))
     },
     coldStart: () => {
       setState('connecting')

@@ -1,6 +1,8 @@
 export type Environment = 'production' | 'staging'
 export type Rule = { percent: number; revision: number }
 export type Snapshot = { environment: Environment; generation: number; flags: Record<string, Rule> }
+export type RefreshFailure =
+  { kind: 'network' } | { kind: 'http' | 'invalid-snapshot'; status: number }
 export type ClientOptions = {
   origin: string
   environment: Environment
@@ -16,7 +18,14 @@ export type Decision = {
   revision: number | null
   percent: number | null
   source: 'snapshot' | 'cache' | 'default'
-  reason: 'current' | 'unavailable' | 'no-snapshot' | 'expired' | 'unknown-flag' | 'missing-subject'
+  reason:
+    | 'current'
+    | 'unavailable'
+    | 'invalid-snapshot'
+    | 'no-snapshot'
+    | 'expired'
+    | 'unknown-flag'
+    | 'missing-subject'
 }
 
 /** Version 1: UTF-8 JSON tuple, FNV-1a, then a 32-bit avalanche. Never hash the rollout percentage. */
@@ -43,30 +52,45 @@ function validSnapshot(value: unknown, environment: Environment): value is Snaps
     !object(value.flags)
   )
     return false
-  return Object.entries(value.flags).every(
-    ([key, rule]) =>
-      /^[a-z][a-z0-9-]{1,47}$/.test(key) &&
-      object(rule) &&
-      positive(rule.revision) &&
-      typeof rule.percent === 'number' &&
-      Number.isInteger(rule.percent) &&
-      rule.percent >= 0 &&
-      rule.percent <= 100,
-  )
+  // The service appends one row for each revision, starting at 1 for every flag.
+  // If a rule went missing in transit, the totals must disagree even on a cold start.
+  let revisions = 0
+  for (const [key, rule] of Object.entries(value.flags)) {
+    if (
+      !/^[a-z][a-z0-9-]{1,47}$/.test(key) ||
+      !object(rule) ||
+      !positive(rule.revision) ||
+      typeof rule.percent !== 'number' ||
+      !Number.isInteger(rule.percent) ||
+      rule.percent < 0 ||
+      rule.percent > 100
+    )
+      return false
+    revisions += rule.revision
+  }
+  return revisions === value.generation
 }
-function sameRules(a: Snapshot, b: Snapshot) {
-  if (Object.keys(a.flags).length !== Object.keys(b.flags).length) return false
-  return Object.entries(a.flags).every(
-    ([key, rule]) =>
-      b.flags[key]?.percent === rule.percent && b.flags[key].revision === rule.revision,
-  )
+function follows(prior: Snapshot, next: Snapshot) {
+  if (next.generation < prior.generation) return false
+  // No flag deletion or revision rewrites. A rollback itself has a new revision.
+  return Object.entries(prior.flags).every(([key, rule]) => {
+    if (!Object.hasOwn(next.flags, key)) return false
+    const candidate = next.flags[key]
+    return (
+      candidate.revision > rule.revision ||
+      (candidate.revision === rule.revision && candidate.percent === rule.percent)
+    )
+  })
 }
 
 /** One instance per environment. Refresh performs I/O, evaluate is synchronous and local. */
 export class ReleaseClient {
   private readonly config: Required<ClientOptions>
   private last?: { snapshot: Snapshot; at: number }
-  private failed = false
+  private failure?: RefreshFailure
+  get lastFailure(): Readonly<RefreshFailure> | undefined {
+    return this.failure
+  }
   private pending?: Promise<boolean>
   constructor(options: ClientOptions) {
     const {
@@ -114,22 +138,25 @@ export class ReleaseClient {
         cache: 'no-store',
         signal: abort.signal,
       })
-      if (!response.ok) throw Error('Snapshot unavailable')
-      const next: unknown = await response.json()
-      if (!validSnapshot(next, environment)) throw Error('Invalid snapshot')
+      if (!response.ok) {
+        this.failure = { kind: 'http', status: response.status }
+        return false
+      }
+      const next: unknown = await response.json().catch((err) => {
+        if (err instanceof SyntaxError) return null
+        throw err
+      })
       const prior = this.last?.snapshot
-      if (
-        prior &&
-        (next.generation < prior.generation ||
-          (next.generation === prior.generation && !sameRules(next, prior)))
-      )
-        throw Error('Inconsistent snapshot')
+      if (!validSnapshot(next, environment) || (prior && !follows(prior, next))) {
+        this.failure = { kind: 'invalid-snapshot', status: response.status }
+        return false
+      }
       this.last = { snapshot: next, at: now() }
-      this.failed = false
+      this.failure = undefined
       return true
     } catch {
       // Failed refreshes must never extend the life of the last good snapshot.
-      this.failed = true
+      this.failure = { kind: 'network' }
       return false
     } finally {
       clearTimeout(timer)
@@ -158,8 +185,13 @@ export class ReleaseClient {
       enabled: bucket < percent * 100,
       revision,
       percent,
-      source: this.failed ? 'cache' : 'snapshot',
-      reason: this.failed ? 'unavailable' : 'current',
+      source: this.failure ? 'cache' : 'snapshot',
+      reason:
+        this.failure?.kind === 'invalid-snapshot'
+          ? 'invalid-snapshot'
+          : this.failure
+            ? 'unavailable'
+            : 'current',
     }
   }
 }

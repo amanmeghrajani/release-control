@@ -23,6 +23,10 @@ Open [127.0.0.1:4315](http://127.0.0.1:4315). The command installs dependencies 
 - **1:00** Click **Cold start** to lose the in-memory snapshot. The default is off. Reconnect by turning off the outage. Bucket 2519 now exceeds the cutoff of 1000.
 - **1:30** Switch to Teo under **Demo identity**. Production is read-only. In Staging, move the slider, review the change and publish with a reason. Maya can edit either environment. Noa can only view.
 
+### What if the API returns 200 but drops a rule?
+
+On a fresh run, choose **Simulate partial snapshot** instead of the outage, then roll back Express checkout. The fault applies only to this inspector. The SDK [rejects the incomplete response](docs/partial.png) and keeps v3 until the original cache deadline. Choose **Cold start** to see the default, then turn the simulation off to accept v4. A second tab receives the full rules throughout.
+
 ## How it works
 
 ```mermaid
@@ -31,7 +35,7 @@ flowchart LR
     B -->|check role and append| C[(SQLite revision log)]
     C -->|latest rule per flag| D[Snapshot endpoint]
     D -->|scoped read key| E[TypeScript SDK]
-    E -->|valid snapshot| F[Local bucket decision]
+    E -->|complete snapshot or unexpired cache| F[Local bucket decision]
     E -->|missing or expired| G[Caller default]
 ```
 
@@ -39,7 +43,9 @@ flowchart LR
 
 [The client](sdk/index.ts) hashes a UTF-8 tuple of environment, flag key and subject into 10,000 buckets. Rollout size is excluded from the hash. This preserves existing assignments as a rollout grows. The percentage describes bucket coverage. Small customer samples can differ.
 
-Run `npm run sdk:demo` to exercise the [SDK over HTTP](examples/outage.ts) with a separate in-memory service and a controlled clock. The demo checks the warm cache, cold start, expiration at 60 seconds and reconnection. Use `npm pack --workspace @release-control/client` after the build to create a local ESM package with type declarations.
+Each flag begins at revision one. Every edit adds one row, so the sum of current revisions must equal the environment's audit row count (the generation). On refresh the SDK checks this total and rejects missing flags, older revisions or a changed percentage under an existing revision. A genuine rollback advances the revision. These checks rely on an append-only store without deletions and cannot authenticate the server.
+
+Run `npm run sdk:demo` to exercise the [SDK over HTTP](examples/outage.ts) with a separate in-memory service and a controlled clock. An incomplete response at 59 seconds leaves the cache intact. At 60 seconds the client uses the caller default. On reconnect it reads v4. Inspect `client.lastFailure` to distinguish network errors, HTTP errors and invalid snapshots. Use `npm pack --workspace @release-control/client` after the build to create a local ESM package with type declarations.
 
 **Trade-offs and limits.** The latest revision takes effect at commit. Online clients see it on refresh. The console refreshes after local writes and every five seconds. Failed refreshes never renew a cached snapshot. Use a suitable default for each flag. This loopback demo uses selectable identities and in-memory credentials. It lacks production authentication, distributed storage and multi-region propagation. The SDK does not persist its cache.
 

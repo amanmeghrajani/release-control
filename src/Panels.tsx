@@ -1,9 +1,11 @@
 import { useState, type CSSProperties } from 'react'
+import type { Decision } from '@release-control/client'
 import {
   Check,
   Cloud,
   CloudOff,
   CloudDownload,
+  FileWarning,
   Code2,
   History,
   RotateCcw,
@@ -134,6 +136,30 @@ export function Rollout({
   )
 }
 
+function explainDecision(decision: Decision, published: number) {
+  const { reason, revision } = decision
+  const behind =
+    revision !== null && revision < published
+      ? `SDK v${revision} is behind the published v${published}.`
+      : null
+  switch (reason) {
+    case 'missing-subject':
+      return 'Enter a user ID to evaluate this flag.'
+    case 'expired':
+      return 'The last snapshot expired. Using the default.'
+    case 'unknown-flag':
+      return 'This flag is absent from the snapshot.'
+    case 'no-snapshot':
+      return 'No snapshot available. Using the default.'
+    case 'invalid-snapshot':
+      return 'Rejected inconsistent rules. ' + (behind ?? 'Using the last good snapshot.')
+    case 'unavailable':
+      return behind ?? 'Using the last good snapshot for up to 60s.'
+    case 'current':
+      return behind ?? 'Evaluating locally from the latest snapshot.'
+  }
+}
+
 export function Inspector({
   data,
   flag,
@@ -145,25 +171,24 @@ export function Inspector({
   user: string
   setUser: (s: string) => void
 }) {
-  const { decision: d, outage, toggle, coldStart, state } = useClient(data, flag.key, user)
+  const {
+    decision: d,
+    simulation,
+    failure,
+    toggle,
+    coldStart,
+    state,
+  } = useClient(data, flag.key, user)
+  const outage = simulation === 'outage'
+  const partial = simulation === 'partial'
   const source = { snapshot: 'Fresh', cache: 'Cached', default: 'Default' }[d.source]
   const current = flag.history[0]
   const pending = state === 'connecting'
-  const divergent = d.revision !== null && current.revision !== d.revision
-  const message =
-    d.reason === 'missing-subject'
-      ? 'Enter a user ID to evaluate this flag.'
-      : d.reason === 'expired'
-        ? 'The last snapshot expired. Using the default.'
-        : d.reason === 'unknown-flag'
-          ? 'This flag is absent from the snapshot.'
-          : d.reason === 'no-snapshot'
-            ? 'No snapshot available. Using the default.'
-            : divergent
-              ? 'SDK v' + d.revision + ' is behind the published v' + current.revision + '.'
-              : state === 'failed'
-                ? 'Using the last good snapshot for up to 60s.'
-                : 'Evaluating locally from the latest snapshot.'
+  const connection = !failure
+    ? 'HTTP 200'
+    : failure.kind === 'network'
+      ? 'No response'
+      : 'HTTP ' + failure.status + (failure.kind === 'invalid-snapshot' ? ' · Rejected' : '')
   return (
     <section
       className={'panel inspector ' + (state === 'failed' ? 'failed' : '')}
@@ -218,14 +243,15 @@ export function Inspector({
             </>
           )}
         </div>
-        <p>{message}</p>
+        <p>{explainDecision(d, current.revision)}</p>
       </div>
       <button
         role="switch"
         aria-checked={outage}
+        disabled={partial}
         aria-label="Simulate outage"
         className="outage"
-        onClick={toggle}
+        onClick={() => toggle('outage')}
       >
         {outage ? <CloudOff size={19} /> : <Cloud size={19} />}
         <strong>Simulate outage</strong>
@@ -233,16 +259,24 @@ export function Inspector({
           <i />
         </span>
       </button>
+      <button
+        role="switch"
+        aria-checked={partial}
+        disabled={outage}
+        aria-label="Simulate partial snapshot"
+        className="outage"
+        onClick={() => toggle('partial')}
+      >
+        <FileWarning size={19} />
+        <strong>Simulate partial snapshot</strong>
+        <span className="switch">
+          <i />
+        </span>
+      </button>
       <div className="card-bottom">
         <span className="status">
           <CloudDownload size={16} />
-          {pending
-            ? 'Refreshing…'
-            : state === 'failed'
-              ? outage
-                ? 'HTTP 503'
-                : 'No response'
-              : 'HTTP 200'}
+          {pending ? 'Refreshing…' : connection}
         </span>
         <button className="quiet" onClick={coldStart}>
           <RefreshCcw size={14} />
