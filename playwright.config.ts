@@ -1,6 +1,7 @@
 import { defineConfig } from '@playwright/test'
 const baseURL = 'http://127.0.0.1:4415'
-const viewport = { width: 1440, height: 1090 }
+// Allow space for the fourth audit row and cache timer without resizing the recording.
+const viewport = { width: 1440, height: process.env.RECORD ? 1200 : 1090 }
 export default defineConfig({
   testDir: 'tests',
   testMatch: '**/*.spec.ts',

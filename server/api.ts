@@ -102,6 +102,14 @@ export function api(path: string) {
     const snapshot = store.snapshot(environment)
     // Omit one rule but leave the journal count intact. Never mutate the store.
     if (req.get('x-demo-partial') === '1') delete snapshot.flags['express-checkout']
+    if (req.get('x-demo-stall') === '1') {
+      // Successful headers and a partial JSON object, then silence past the SDK deadline.
+      const json = JSON.stringify(snapshot)
+      res.type('json').write(json.slice(0, 1))
+      const resume = setTimeout(() => res.end(json.slice(1)), 4000)
+      res.once('close', () => clearTimeout(resume))
+      return
+    }
     res.json(snapshot)
   })
   app.use(express.static('dist'))

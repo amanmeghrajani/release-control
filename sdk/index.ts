@@ -2,7 +2,9 @@ export type Environment = 'production' | 'staging'
 export type Rule = { percent: number; revision: number }
 export type Snapshot = { environment: Environment; generation: number; flags: Record<string, Rule> }
 export type RefreshFailure =
-  { kind: 'network' } | { kind: 'http' | 'invalid-snapshot'; status: number }
+  | { kind: 'network' | 'clock' }
+  | { kind: 'timeout'; timeoutMs: number }
+  | { kind: 'http' | 'invalid-snapshot'; status: number }
 export type ClientOptions = {
   origin: string
   environment: Environment
@@ -86,10 +88,24 @@ function follows(prior: Snapshot, next: Snapshot) {
 /** One instance per environment. Refresh performs I/O, evaluate is synchronous and local. */
 export class ReleaseClient {
   private readonly config: Required<ClientOptions>
-  private last?: { snapshot: Snapshot; at: number }
+  private last?: { snapshot: Snapshot; at: number; observed: number; expired: boolean }
   private failure?: RefreshFailure
   get lastFailure(): Readonly<RefreshFailure> | undefined {
     return this.failure
+  }
+  /** Milliseconds this snapshot can still be used, including during an outage. */
+  get cacheRemainingMs() {
+    const last = this.last
+    if (!last || last.expired) return 0
+    const time = this.config.now()
+    const left = this.config.maxAgeMs - (time - last.at)
+    // Expire permanently on clock regression. Keep the revision floor for the next refresh.
+    if (!Number.isFinite(time) || time < last.observed || left <= 0) {
+      last.expired = true
+      return 0
+    }
+    last.observed = time
+    return left
   }
   private pending?: Promise<boolean>
   constructor(options: ClientOptions) {
@@ -106,7 +122,8 @@ export class ReleaseClient {
       !['production', 'staging'].includes(environment) ||
       !readKey ||
       !positive(maxAgeMs) ||
-      !positive(timeoutMs)
+      !positive(timeoutMs) ||
+      timeoutMs > 2_147_483_647
     )
       throw Error('Invalid SDK configuration')
     this.config = {
@@ -126,32 +143,60 @@ export class ReleaseClient {
       })
     return this.pending
   }
+  // This step can finish after the deadline. It cannot publish a result or mutate the cache.
+  private async read(signal: AbortSignal) {
+    const { origin, environment, readKey, fetcher } = this.config
+    const response = await fetcher(origin + '/sdk/' + environment, {
+      headers: { Authorization: 'Bearer ' + readKey },
+      redirect: 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal,
+    })
+    if (signal.aborted || !response.ok) {
+      void response.body?.cancel().catch(() => {})
+      return { ok: false, status: response.status, next: null }
+    }
+    const next: unknown = await response.json().catch((err) => {
+      if (err instanceof SyntaxError) return null
+      throw err
+    })
+    return { ok: true, status: response.status, next }
+  }
   private async load() {
-    const { origin, environment, readKey, timeoutMs, fetcher, now } = this.config
+    const { environment, timeoutMs, now } = this.config
     const abort = new AbortController()
-    const timer = setTimeout(() => abort.abort(), timeoutMs)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        // Settle first. The transport may ignore cancellation or reject immediately.
+        resolve(null)
+        abort.abort()
+      }, timeoutMs)
+    })
     try {
-      const response = await fetcher(origin + '/sdk/' + environment, {
-        headers: { Authorization: 'Bearer ' + readKey },
-        redirect: 'error',
-        credentials: 'omit',
-        cache: 'no-store',
-        signal: abort.signal,
-      })
+      const response = await Promise.race([this.read(abort.signal), deadline])
+      if (!response) {
+        this.failure = { kind: 'timeout', timeoutMs }
+        return false
+      }
       if (!response.ok) {
         this.failure = { kind: 'http', status: response.status }
         return false
       }
-      const next: unknown = await response.json().catch((err) => {
-        if (err instanceof SyntaxError) return null
-        throw err
-      })
+      const { next } = response
       const prior = this.last?.snapshot
       if (!validSnapshot(next, environment) || (prior && !follows(prior, next))) {
         this.failure = { kind: 'invalid-snapshot', status: response.status }
         return false
       }
-      this.last = { snapshot: next, at: now() }
+      const at = now()
+      if (!Number.isFinite(at)) {
+        if (this.last) this.last.expired = true
+        this.failure = { kind: 'clock' }
+        return false
+      }
+      this.last = { snapshot: next, at, observed: at, expired: false }
       this.failure = undefined
       return true
     } catch {
@@ -163,7 +208,7 @@ export class ReleaseClient {
     }
   }
   evaluate(key: string, subject: string, fallback = false): Decision {
-    const { environment, maxAgeMs, now } = this.config
+    const { environment } = this.config
     const bucket = bucketFor(environment, key, subject)
     const useDefault = (reason: Decision['reason']): Decision => ({
       enabled: fallback,
@@ -175,8 +220,7 @@ export class ReleaseClient {
     })
     if (!subject.trim()) return useDefault('missing-subject')
     if (!this.last) return useDefault('no-snapshot')
-    const age = now() - this.last.at
-    if (age >= maxAgeMs || age < 0) return useDefault('expired')
+    if (!this.cacheRemainingMs) return useDefault('expired')
     const { flags } = this.last.snapshot
     if (!Object.hasOwn(flags, key)) return useDefault('unknown-flag')
     const { revision, percent } = flags[key]

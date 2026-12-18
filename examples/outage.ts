@@ -20,6 +20,7 @@ try {
   const { readKey } = await fetch(origin + '/api/production', { headers }).then((r) => r.json())
   let offline = false,
     partial = false,
+    stalled = false,
     time = 0
   const options = {
     origin,
@@ -31,6 +32,7 @@ try {
       const h = new Headers(init?.headers)
       if (offline) h.set('X-Demo-Outage', '1')
       if (partial) h.set('X-Demo-Partial', '1')
+      if (stalled) h.set('X-Demo-Stall', '1')
       return fetch(url, { ...init, headers: h })
     },
   }
@@ -57,9 +59,16 @@ try {
   time += 59_000
   await sample('Incomplete 200 at 59s')
   assert.deepEqual(client.lastFailure, { kind: 'invalid-snapshot', status: 200 })
-  time += 1_000
-  await sample('60s later (test clock)')
   partial = false
+  stalled = true
+  await sample('Stalled response at 59s')
+  assert.deepEqual(client.lastFailure, { kind: 'timeout', timeoutMs: 2000 })
+  assert.equal(client.cacheRemainingMs, 1000)
+  time += 1_000
+  stalled = false
+  offline = true
+  await sample('60s later (test clock)')
+  offline = false
   await sample('Reconnected')
   console.table(results)
   assert.deepEqual(
@@ -68,6 +77,7 @@ try {
       ['snapshot', true, 3],
       ['cache', true, 3],
       ['default', false, null],
+      ['cache', true, 3],
       ['cache', true, 3],
       ['default', false, null],
       ['snapshot', false, 4],

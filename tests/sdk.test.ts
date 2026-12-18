@@ -174,7 +174,7 @@ test('valid snapshots may add a flag and skip intermediate generations', async (
   assert.equal(client.evaluate(key, id).revision, 3)
   assert(await client.refresh())
 })
-test('timeout cancels a stalled fetch and a later refresh can succeed', async () => {
+test('a cooperative fetch gets an abort signal and a timeout diagnostic', async () => {
   let stalled = true
   const client = new ReleaseClient({
     origin: 'http://localhost',
@@ -190,10 +190,140 @@ test('timeout cancels a stalled fetch and a later refresh can succeed', async ()
   })
   assert.equal(await client.refresh(), false)
   assert.equal(client.evaluate(key, id).source, 'default')
-  assert.deepEqual(client.lastFailure, { kind: 'network' })
+  assert.deepEqual(client.lastFailure, { kind: 'timeout', timeoutMs: 15 })
   stalled = false
   assert(await client.refresh())
   assert.equal(client.evaluate(key, id).source, 'snapshot')
+})
+
+for (const step of ['headers', 'body'] as const) {
+  test('late ' + step + ' cannot block a retry or replace the recovered snapshot', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let release!: () => void
+    let signal!: AbortSignal
+    let calls = 0
+    let time = 0
+    const client = new ReleaseClient({
+      environment: 'production',
+      origin: 'http://localhost',
+      readKey: 'sample',
+      timeoutMs: 20,
+      maxAgeMs: 100,
+      now: () => time,
+      fetcher: async (_, options) => {
+        calls++
+        if (calls === 1) return Response.json(snapshot())
+        if (calls > 2) return Response.json(snapshot(10, 4))
+        signal = options!.signal!
+        // Deliberately ignore cancellation. The late rules pass generation checks.
+        const late = snapshot(100, 5)
+        if (step === 'headers')
+          return new Promise<Response>((resolve) => {
+            release = () => resolve(Response.json(late))
+          })
+        const bytes = new TextEncoder().encode(JSON.stringify(late))
+        return new Response(
+          new ReadableStream({
+            start(stream) {
+              stream.enqueue(bytes.slice(0, 1))
+              release = () => {
+                stream.enqueue(bytes.slice(1))
+                stream.close()
+              }
+            },
+          }),
+        )
+      },
+    })
+    assert(await client.refresh())
+    time = 99
+    const inflight = client.refresh()
+    assert.equal(client.refresh(), inflight)
+    let settled: boolean | undefined
+    void inflight.then((result) => {
+      settled = result
+    })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    t.mock.timers.tick(19)
+    assert.equal(signal.aborted, false)
+    assert.equal(settled, undefined)
+    t.mock.timers.tick(1)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert(signal.aborted)
+    assert.equal(settled, false)
+    assert.deepEqual(client.lastFailure, { kind: 'timeout', timeoutMs: 20 })
+    assert.equal(client.evaluate(key, id).source, 'cache')
+    assert.equal(client.cacheRemainingMs, 1)
+    time = 100
+    assert.equal(client.evaluate(key, id).reason, 'expired')
+    assert(await client.refresh())
+    assert.equal(calls, 3)
+    time = 125
+    release()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(client.lastFailure, undefined)
+    assert.equal(client.evaluate(key, id).revision, 4)
+    assert.equal(client.evaluate(key, id).enabled, false)
+    assert.equal(client.cacheRemainingMs, 75)
+  })
+}
+
+test('clock changes cannot revive expired rules or erase the revision floor', async () => {
+  const { client, at, set } = fixture()
+  assert(await client.refresh())
+  for (const invalid of [110, Number.NaN, 7]) {
+    at(invalid)
+    assert.equal(client.evaluate(key, id).reason, 'expired')
+    at(10)
+    assert.equal(client.evaluate(key, id).reason, 'expired')
+    set(snapshot(0, 2))
+    assert.equal(await client.refresh(), false)
+    assert.equal(client.cacheRemainingMs, 0)
+    set(snapshot())
+    assert(await client.refresh())
+    assert.equal(client.cacheRemainingMs, 100)
+  }
+})
+
+test('a rejected request before the deadline remains a network failure', async () => {
+  const client = new ReleaseClient({
+    environment: 'production',
+    origin: 'http://localhost',
+    readKey: 'sample',
+    fetcher: async () => {
+      throw Error('offline')
+    },
+  })
+  assert.equal(await client.refresh(), false)
+  assert.deepEqual(client.lastFailure, { kind: 'network' })
+  assert.equal(client.evaluate(key, id).reason, 'no-snapshot')
+})
+
+test('an invalid clock cannot stamp a new snapshot or extend a previous one', async () => {
+  const { client, at, set } = fixture()
+  assert(await client.refresh())
+  at(Number.NaN)
+  set(snapshot(10, 4))
+  assert.equal(await client.refresh(), false)
+  assert.deepEqual(client.lastFailure, { kind: 'clock' })
+  at(11)
+  assert.equal(client.evaluate(key, id).reason, 'expired')
+  assert(await client.refresh())
+  assert.equal(client.evaluate(key, id).revision, 4)
+})
+
+test('reject timeout values beyond the platform timer range', () => {
+  for (const timeoutMs of [-1, 0, 2.5, 2_147_483_648])
+    assert.throws(
+      () =>
+        new ReleaseClient({
+          origin: 'http://localhost',
+          readKey: 'sample',
+          environment: 'staging',
+          timeoutMs,
+        }),
+      /Invalid SDK configuration/,
+    )
 })
 
 test('invalid JSON and an HTTP failure expose distinct diagnostics and keep the same cache', async () => {

@@ -27,6 +27,10 @@ Open [127.0.0.1:4315](http://127.0.0.1:4315). The command installs dependencies 
 
 On a fresh run, choose **Simulate partial snapshot** instead of the outage, then roll back Express checkout. The fault applies only to this inspector. The SDK [rejects the incomplete response](docs/partial.png) and keeps v3 until the original cache deadline. Choose **Cold start** to see the default, then turn the simulation off to accept v4. A second tab receives the full rules throughout.
 
+### What if only the headers arrive?
+
+Open a fresh demo in two tabs. In one tab, turn on **Simulate stalled response**. The API sends HTTP 200 and the first byte of JSON, then pauses for four seconds. Wait for **Timed out after 2s** and roll back to 10%. [Compare the published and cached decisions](docs/timeout.png) for bucket 2519. The other tab receives v4 on refresh. Leave the fault on until the countdown reaches zero. The inspector falls back to disabled. Turn the fault off to load v4.
+
 ## How it works
 
 ```mermaid
@@ -45,9 +49,11 @@ flowchart LR
 
 Each flag begins at revision one. Every edit adds one row, so the sum of current revisions must equal the environment's audit row count (the generation). On refresh the SDK checks this total and rejects missing flags, older revisions or a changed percentage under an existing revision. A genuine rollback advances the revision. These checks rely on an append-only store without deletions and cannot authenticate the server.
 
-Run `npm run sdk:demo` to exercise the [SDK over HTTP](examples/outage.ts) with a separate in-memory service and a controlled clock. An incomplete response at 59 seconds leaves the cache intact. At 60 seconds the client uses the caller default. On reconnect it reads v4. Inspect `client.lastFailure` to distinguish network errors, HTTP errors and invalid snapshots. Use `npm pack --workspace @release-control/client` after the build to create a local ESM package with type declarations.
+Run `npm run sdk:demo` to exercise the [SDK over HTTP](examples/outage.ts) with a separate in-memory service and a controlled cache clock. At 59 seconds, an incomplete snapshot and a stalled stream leave one second on the original cache. At 60 seconds the client uses the caller default. On reconnect it reads v4. Inspect `client.lastFailure` and `client.cacheRemainingMs` for diagnostics. Use `npm pack --workspace @release-control/client` after the build to create a local ESM package with type declarations.
 
-**Trade-offs and limits.** The latest revision takes effect at commit. Online clients see it on refresh. The console refreshes after local writes and every five seconds. Failed refreshes never renew a cached snapshot. Use a suitable default for each flag. This loopback demo uses selectable identities and in-memory credentials. It lacks production authentication, distributed storage and multi-region propagation. The SDK does not persist its cache.
+Concurrent refreshes share one promise. The timeout covers waiting for headers and reading the body. The SDK signals cancellation and releases callers even if a custom fetcher ignores it. Only the winning result may update the cache. [Tests](tests/sdk.test.ts) deliver a late v5 after a successful v4 retry. The late result cannot replace v4 or extend its lifetime. A clock that goes backward during evaluation expires the cache until another valid refresh.
+
+**Trade-offs and limits.** Edits take effect at commit. The console refreshes after local writes and every five seconds. A timer cannot interrupt synchronous JavaScript or force a custom adapter to release resources. The in-memory cache is lost on restart, so choose a safe default per flag. This loopback demo uses selectable identities and process-local credentials. It lacks production authentication, distributed storage and multi-region propagation.
 
 ## Verify
 

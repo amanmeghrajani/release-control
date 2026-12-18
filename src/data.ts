@@ -61,7 +61,8 @@ export function useWorkspace(environment: Environment, token: string) {
   return { data, problem, refresh: load }
 }
 
-type Simulation = 'live' | 'outage' | 'partial'
+type Simulation = 'live' | 'outage' | 'partial' | 'stall'
+const cacheMs = 60_000
 
 export function useClient(data: Workspace, key: string, subject: string) {
   const [simulation, setSimulation] = useState<Simulation>('live')
@@ -75,11 +76,13 @@ export function useClient(data: Workspace, key: string, subject: string) {
         origin: window.location.origin,
         environment: data.environment,
         readKey: data.readKey,
-        maxAgeMs: 60_000,
+        maxAgeMs: cacheMs,
+        timeoutMs: 2000,
         fetcher: (url, init) => {
           const headers = new Headers(init?.headers)
           if (mode.current === 'outage') headers.set('X-Demo-Outage', '1')
           if (mode.current === 'partial') headers.set('X-Demo-Partial', '1')
+          if (mode.current === 'stall') headers.set('X-Demo-Stall', '1')
           return fetch(url, { ...init, headers })
         },
       }),
@@ -113,6 +116,8 @@ export function useClient(data: Workspace, key: string, subject: string) {
     decision: sdk.evaluate(key, subject, false),
     simulation,
     failure: sdk.lastFailure,
+    remainingSeconds: Math.ceil(sdk.cacheRemainingMs / 1000),
+    cacheSeconds: cacheMs / 1000,
     state,
     toggle: (fault: Exclude<Simulation, 'live'>) => {
       setState('connecting')

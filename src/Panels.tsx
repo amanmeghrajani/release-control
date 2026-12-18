@@ -1,11 +1,12 @@
 import { useState, type CSSProperties } from 'react'
-import type { Decision } from '@release-control/client'
+import type { Decision, RefreshFailure } from '@release-control/client'
 import {
   Check,
   Cloud,
   CloudOff,
   CloudDownload,
   FileWarning,
+  Timer,
   Code2,
   History,
   RotateCcw,
@@ -39,6 +40,7 @@ export function Rollout({
   busy,
 }: RolloutProps) {
   const changed = percent !== current.percent
+  const included = bucket !== null && bucket < percent * 100
   return (
     <section className="panel rollout" aria-labelledby="rollout">
       <div className="panel-head">
@@ -90,6 +92,14 @@ export function Rollout({
           Selected user
         </span>
       </div>
+      {bucket !== null && (
+        <div className="bucket-result" data-testid="rollout-result">
+          <span>
+            {changed ? 'Preview' : 'Published v' + current.revision} · Bucket {bucket}
+          </span>
+          <strong>{included ? 'Enabled' : 'Disabled'}</strong>
+        </div>
+      )}
       <div className="scale">
         <input
           type="range"
@@ -154,9 +164,25 @@ function explainDecision(decision: Decision, published: number) {
     case 'invalid-snapshot':
       return 'Rejected inconsistent rules. ' + (behind ?? 'Using the last good snapshot.')
     case 'unavailable':
-      return behind ?? 'Using the last good snapshot for up to 60s.'
+      return behind ?? 'Using the last good snapshot.'
     case 'current':
       return behind ?? 'Evaluating locally from the latest snapshot.'
+  }
+}
+
+function connectionStatus(failure?: Readonly<RefreshFailure>) {
+  if (!failure) return 'HTTP 200'
+  switch (failure.kind) {
+    case 'timeout':
+      return `Timed out after ${failure.timeoutMs / 1000}s`
+    case 'clock':
+      return 'Invalid client clock'
+    case 'network':
+      return 'No response'
+    case 'invalid-snapshot':
+      return `HTTP ${failure.status} · Rejected`
+    case 'http':
+      return 'HTTP ' + failure.status
   }
 }
 
@@ -175,20 +201,20 @@ export function Inspector({
     decision: d,
     simulation,
     failure,
+    remainingSeconds,
+    cacheSeconds,
     toggle,
     coldStart,
     state,
   } = useClient(data, flag.key, user)
-  const outage = simulation === 'outage'
-  const partial = simulation === 'partial'
+  const faults = [
+    ['outage', 'Simulate outage', simulation === 'outage' ? CloudOff : Cloud],
+    ['partial', 'Simulate partial snapshot', FileWarning],
+    ['stall', 'Simulate stalled response', Timer],
+  ] as const
   const source = { snapshot: 'Fresh', cache: 'Cached', default: 'Default' }[d.source]
   const current = flag.history[0]
   const pending = state === 'connecting'
-  const connection = !failure
-    ? 'HTTP 200'
-    : failure.kind === 'network'
-      ? 'No response'
-      : 'HTTP ' + failure.status + (failure.kind === 'invalid-snapshot' ? ' · Rejected' : '')
   return (
     <section
       className={'panel inspector ' + (state === 'failed' ? 'failed' : '')}
@@ -218,65 +244,68 @@ export function Inspector({
           spellCheck={false}
         />
       </div>
-      <div className="decision" data-testid="decision" role="status" aria-live="polite">
-        <div className="result">
-          <strong className={d.enabled ? 'yes' : 'no'}>
-            {d.enabled ? <Check size={17} /> : <Minus size={17} />}
-            {d.enabled ? 'Enabled' : 'Disabled'}
-          </strong>
-          <code>
-            {d.revision === null ? 'fallback' : 'v' + d.revision + ' · ' + d.percent + '%'}
-          </code>
+      <div className="decision">
+        <div data-testid="decision" role="status" aria-live="polite">
+          <div className="result">
+            <strong className={d.enabled ? 'yes' : 'no'}>
+              {d.enabled ? <Check size={17} /> : <Minus size={17} />}
+              {d.enabled ? 'Enabled' : 'Disabled'}
+            </strong>
+            <code>
+              {d.revision === null ? 'fallback' : 'v' + d.revision + ' · ' + d.percent + '%'}
+            </code>
+          </div>
+          <div className="formula">
+            {d.percent === null ? (
+              <code>defaultValue = false</code>
+            ) : (
+              <>
+                <span>
+                  Bucket <b>{d.bucket}</b>
+                </span>
+                <b>{d.enabled ? '<' : '≥'}</b>
+                <span>
+                  Cutoff <b>{d.percent * 100}</b>
+                </span>
+              </>
+            )}
+          </div>
+          <p>{explainDecision(d, current.revision)}</p>
         </div>
-        <div className="formula">
-          {d.percent === null ? (
-            <code>defaultValue = false</code>
-          ) : (
-            <>
-              <span>
-                Bucket <b>{d.bucket}</b>
-              </span>
-              <b>{d.enabled ? '<' : '≥'}</b>
-              <span>
-                Cutoff <b>{d.percent * 100}</b>
-              </span>
-            </>
-          )}
-        </div>
-        <p>{explainDecision(d, current.revision)}</p>
+        {d.source === 'cache' && (
+          <div className="cache-time" role="timer">
+            <span>
+              Cache expires in <b>{remainingSeconds}s</b>
+            </span>
+            <progress
+              aria-label="Remaining cache lifetime"
+              value={remainingSeconds}
+              max={cacheSeconds}
+            />
+          </div>
+        )}
       </div>
-      <button
-        role="switch"
-        aria-checked={outage}
-        disabled={partial}
-        aria-label="Simulate outage"
-        className="outage"
-        onClick={() => toggle('outage')}
-      >
-        {outage ? <CloudOff size={19} /> : <Cloud size={19} />}
-        <strong>Simulate outage</strong>
-        <span className="switch">
-          <i />
-        </span>
-      </button>
-      <button
-        role="switch"
-        aria-checked={partial}
-        disabled={outage}
-        aria-label="Simulate partial snapshot"
-        className="outage"
-        onClick={() => toggle('partial')}
-      >
-        <FileWarning size={19} />
-        <strong>Simulate partial snapshot</strong>
-        <span className="switch">
-          <i />
-        </span>
-      </button>
+      {faults.map(([kind, label, Icon]) => (
+        <button
+          key={kind}
+          role="switch"
+          aria-checked={simulation === kind}
+          disabled={simulation !== 'live' && simulation !== kind}
+          aria-label={label}
+          className="outage"
+          onClick={() => toggle(kind)}
+        >
+          <Icon size={19} />
+          <strong>{label}</strong>
+          <span className="switch">
+            <i />
+          </span>
+        </button>
+      ))}
       <div className="card-bottom">
-        <span className="status">
+        <span className="status" role="status">
           <CloudDownload size={16} />
-          {pending ? 'Refreshing…' : connection}
+          {pending ? 'Refreshing…' : connectionStatus(failure)}
         </span>
         <button className="quiet" onClick={coldStart}>
           <RefreshCcw size={14} />
